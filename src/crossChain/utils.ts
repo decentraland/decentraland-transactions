@@ -24,6 +24,34 @@ export const MAX_FROM_AMOUNT_INCREASE_BPS = 500
 // for normal trade sizes.
 export const MAX_QUOTE_ITERATIONS = 4
 
+// Margin added on top of the proportional bump of fromAmount. A larger trade
+// gets a slightly worse price, so raising fromAmount by exactly the shortfall
+// lands at or just below requiredMin, and each new quote only gets closer to it.
+export const BUMP_MARGIN_BPS = 10
+
+// Squid accepts about one quote per second from the same address and answers
+// 429 to the rest, so quotes are started at least this many milliseconds apart.
+export const QUOTE_INTERVAL = 1200
+
+// Attempts to repeat a quote that Squid rejected with a 429, and the longest
+// wait it can ask for (in milliseconds) before giving up instead.
+export const MAX_RATE_LIMIT_RETRIES = 2
+export const MAX_RATE_LIMIT_WAIT = 5000
+
+/**
+ * Milliseconds to wait before repeating a request that Squid rejected for
+ * exceeding its rate limit, or undefined if it failed for any other reason.
+ */
+export function getRateLimitWait(error: any): number | undefined {
+  if (!error || !error.response || error.response.status !== 429) {
+    return undefined
+  }
+  const retryAfter = Number(
+    error.response.data && error.response.data.retryAfter
+  )
+  return Math.max(retryAfter > 0 ? retryAfter * 1000 : 0, QUOTE_INTERVAL)
+}
+
 export class InsufficientLiquidityError extends Error {
   public readonly toAmountMin: string
   public readonly requiredMin: string
