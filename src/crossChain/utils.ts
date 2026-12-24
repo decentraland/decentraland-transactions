@@ -31,7 +31,9 @@ export const BUMP_MARGIN_BPS = 10
 
 // Squid accepts about one quote per second from the same address and answers
 // 429 to the rest, so quotes are started at least this many milliseconds apart.
-export const QUOTE_INTERVAL = 1200
+// It is longer than a second because a busy page delays the first request, which
+// brings the second one closer.
+export const QUOTE_INTERVAL = 1500
 
 // Attempts to repeat a quote that Squid rejected with a 429, and the longest
 // wait it can ask for (in milliseconds) before giving up instead.
