@@ -18,6 +18,11 @@ import {
   SAFETY_MARGIN_BPS,
   MAX_FROM_AMOUNT_INCREASE_BPS,
   MAX_QUOTE_ITERATIONS,
+  BUMP_MARGIN_BPS,
+  QUOTE_INTERVAL,
+  MAX_RATE_LIMIT_RETRIES,
+  MAX_RATE_LIMIT_WAIT,
+  getRateLimitWait,
   InsufficientLiquidityError
 } from './utils'
 import {
@@ -34,6 +39,8 @@ const INTEGRATOR_ID = 'decentraland-sdk'
 export class AxelarProvider implements CrossChainProvider {
   public squid: Squid
   public initialized = false
+  private nextQuoteAt = 0
+
   constructor(squidURL: string) {
     this.squid = new Squid({
       baseUrl: squidURL,
@@ -777,6 +784,36 @@ export class AxelarProvider implements CrossChainProvider {
     })
   }
 
+  // Asks Squid for a quote, keeping QUOTE_INTERVAL between the ones of this
+  // provider and repeating those rejected for exceeding the rate limit. The
+  // limit is per address, so buyers sharing a provider wait for each other.
+  private async getQuote(
+    routeRequest: Parameters<Squid['getRoute']>[0]
+  ): Promise<RouteResponse> {
+    for (let retries = 0; ; retries++) {
+      const now = Date.now()
+      const startAt = Math.max(this.nextQuoteAt, now)
+      this.nextQuoteAt = startAt + QUOTE_INTERVAL
+      if (startAt > now) {
+        await new Promise(resolve => setTimeout(resolve, startAt - now))
+      }
+
+      try {
+        return await this.squid.getRoute(routeRequest)
+      } catch (error) {
+        const wait = getRateLimitWait(error)
+        if (
+          wait === undefined ||
+          wait > MAX_RATE_LIMIT_WAIT ||
+          retries === MAX_RATE_LIMIT_RETRIES
+        ) {
+          throw error
+        }
+        this.nextQuoteAt = Math.max(this.nextQuoteAt, Date.now() + wait)
+      }
+    }
+  }
+
   // Quotes a Squid route iteratively until route.estimate.toAmountMin is at
   // least the destination price plus a safety margin. Squid's RouteRequest
   // does not accept a target output amount, so we adjust fromAmount and
@@ -805,7 +842,7 @@ export class AxelarProvider implements CrossChainProvider {
     let lastToAmountMin = ethers.BigNumber.from(0)
 
     for (let i = 0; i < MAX_QUOTE_ITERATIONS; i++) {
-      const route = await this.squid.getRoute({
+      const route = await this.getQuote({
         ...routeRequest,
         fromAmount: fromAmount.toString()
       })
@@ -826,8 +863,9 @@ export class AxelarProvider implements CrossChainProvider {
 
       // Bump fromAmount proportionally to the shortfall. Squid does not expose
       // an exact inverse for toAmountMin → fromAmount, so we scale linearly:
-      // newFromAmount = fromAmount × (requiredMin / toAmountMin). For typical
-      // trade sizes this converges in 1–2 iterations.
+      // newFromAmount = fromAmount × (requiredMin / toAmountMin), plus a small
+      // margin so that the next quote doesn't fall just short of requiredMin.
+      // For typical trade sizes this converges in 1–2 iterations.
       const bumpedFromAmount = fromAmount.mul(requiredMin).div(toAmountMin)
 
       if (bumpedFromAmount.gt(maxFromAmount)) {
@@ -838,7 +876,12 @@ export class AxelarProvider implements CrossChainProvider {
         )
       }
 
-      fromAmount = bumpedFromAmount
+      const safeFromAmount = bumpedFromAmount
+        .mul(10000 + BUMP_MARGIN_BPS)
+        .div(10000)
+      fromAmount = safeFromAmount.gt(maxFromAmount)
+        ? maxFromAmount
+        : safeFromAmount
     }
 
     throw new InsufficientLiquidityError(

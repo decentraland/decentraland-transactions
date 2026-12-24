@@ -15,6 +15,9 @@ import { AxelarProvider } from '../src/crossChain/AxelarProvider'
 import {
   InsufficientLiquidityError,
   MAX_QUOTE_ITERATIONS,
+  MAX_RATE_LIMIT_RETRIES,
+  MAX_RATE_LIMIT_WAIT,
+  QUOTE_INTERVAL,
   SAFETY_MARGIN_BPS
 } from '../src/crossChain/utils'
 
@@ -61,14 +64,25 @@ describe('AxelarProvider', () => {
     // Helper: invoke the private method via cast. Encapsulation is enforced
     // at the type level for callers; tests need direct access to exercise
     // every branch without standing up the full destination-call mocks.
-    function callGetSafeRoute(
+    // Runs the waits between quotes, which use fake timers.
+    async function callGetSafeRoute(
       request: ReturnType<typeof buildRouteRequest>,
       price: string = destinationPrice
-    ): Promise<unknown> {
-      return (provider as any).getSafeRoute(request, price)
+    ): Promise<any> {
+      const route = (provider as any).getSafeRoute(request, price)
+      route.catch(() => undefined) // The caller handles it once the timers ran
+      await jest.runAllTimersAsync()
+      return route
+    }
+
+    function rateLimitError(retryAfter?: number) {
+      return Object.assign(new Error('Request failed with status code 429'), {
+        response: { status: 429, data: { retryAfter } }
+      })
     }
 
     beforeEach(() => {
+      jest.useFakeTimers()
       provider = new AxelarProvider('http://test.invalid')
       mockGetRoute = jest.fn()
       // Replace the squid instance with a minimal mock; the real one is also
@@ -80,7 +94,232 @@ describe('AxelarProvider', () => {
     })
 
     afterEach(() => {
+      jest.useRealTimers()
       jest.clearAllMocks()
+    })
+
+    describe('when a larger amount gets a slightly worse price', () => {
+      beforeEach(() => {
+        // Delivers 98% of the amount, minus a price impact that grows with it
+        mockGetRoute.mockImplementation(({ fromAmount }) => {
+          const amount = Number(fromAmount)
+          return Promise.resolve(
+            fakeRouteResponse(
+              String(Math.floor(amount * (0.98 - (amount / 1e9) * 0.02)))
+            )
+          )
+        })
+      })
+
+      it('should get a sufficient route on the second quote', async () => {
+        const route = await callGetSafeRoute(
+          buildRouteRequest('1000000000'),
+          '960000000'
+        )
+
+        expect(Number(route.route.estimate.toAmountMin)).toBeGreaterThanOrEqual(
+          964800000
+        )
+        expect(mockGetRoute).toHaveBeenCalledTimes(2)
+      })
+    })
+
+    describe('when the bump only exceeds the max because of its margin', () => {
+      beforeEach(() => {
+        // 1000 × 1003.995 / 957 = 1049.1, and 1050.2 with the margin. The max is 1050
+        mockGetRoute
+          .mockResolvedValueOnce(fakeRouteResponse('957000000'))
+          .mockResolvedValueOnce(fakeRouteResponse('1005000000'))
+      })
+
+      it('should quote the max amount', async () => {
+        await callGetSafeRoute(buildRouteRequest('1000000000'), '999000000')
+
+        expect(mockGetRoute).toHaveBeenLastCalledWith(
+          expect.objectContaining({ fromAmount: '1050000000' })
+        )
+      })
+    })
+
+    describe('when more than one quote is needed', () => {
+      let startTimes: number[]
+
+      beforeEach(() => {
+        startTimes = []
+        mockGetRoute.mockImplementation(() => {
+          startTimes.push(Date.now())
+          return Promise.resolve(
+            fakeRouteResponse(startTimes.length === 1 ? '990' : '1005')
+          )
+        })
+      })
+
+      it('should wait between them to stay within the rate limit', async () => {
+        await callGetSafeRoute(buildRouteRequest())
+
+        expect(startTimes[1] - startTimes[0]).toBe(QUOTE_INTERVAL)
+      })
+    })
+
+    describe('when several routes are requested at the same time', () => {
+      let startTimes: number[]
+      let gaps: () => number[]
+
+      beforeEach(() => {
+        startTimes = []
+        gaps = () => startTimes.slice(1).map((time, i) => time - startTimes[i])
+      })
+
+      describe('and Squid accepts all the quotes', () => {
+        beforeEach(() => {
+          mockGetRoute.mockImplementation(() => {
+            startTimes.push(Date.now())
+            return Promise.resolve(fakeRouteResponse(SUFFICIENT_TO_AMOUNT_MIN))
+          })
+        })
+
+        it('should give each quote its own turn', async () => {
+          await Promise.all([
+            callGetSafeRoute(buildRouteRequest()),
+            callGetSafeRoute(buildRouteRequest()),
+            callGetSafeRoute(buildRouteRequest())
+          ])
+
+          expect(gaps()).toEqual([QUOTE_INTERVAL, QUOTE_INTERVAL])
+        })
+      })
+
+      describe('and Squid rejects the first quote for exceeding the rate limit', () => {
+        beforeEach(() => {
+          mockGetRoute.mockImplementation(() => {
+            startTimes.push(Date.now())
+            return startTimes.length === 1
+              ? Promise.reject(rateLimitError(1))
+              : Promise.resolve(fakeRouteResponse(SUFFICIENT_TO_AMOUNT_MIN))
+          })
+        })
+
+        it('should repeat it after the turns already taken', async () => {
+          await Promise.all([
+            callGetSafeRoute(buildRouteRequest()),
+            callGetSafeRoute(buildRouteRequest()),
+            callGetSafeRoute(buildRouteRequest())
+          ])
+
+          expect(gaps()).toEqual([
+            QUOTE_INTERVAL,
+            QUOTE_INTERVAL,
+            QUOTE_INTERVAL
+          ])
+        })
+      })
+    })
+
+    describe('when Squid rejects a quote for exceeding the rate limit', () => {
+      let startTimes: number[]
+      let retryAfter: number | undefined
+
+      beforeEach(() => {
+        startTimes = []
+        mockGetRoute.mockImplementation(() => {
+          startTimes.push(Date.now())
+          return startTimes.length === 1
+            ? Promise.reject(rateLimitError(retryAfter))
+            : Promise.resolve(fakeRouteResponse(SUFFICIENT_TO_AMOUNT_MIN))
+        })
+      })
+
+      describe('and it says how long to wait', () => {
+        beforeEach(() => {
+          retryAfter = 3
+        })
+
+        it('should repeat the quote after that time', async () => {
+          await callGetSafeRoute(buildRouteRequest())
+
+          expect(startTimes[1] - startTimes[0]).toBe(3000)
+        })
+
+        it('should repeat it with the same amount', async () => {
+          await callGetSafeRoute(buildRouteRequest())
+
+          expect(mockGetRoute).toHaveBeenLastCalledWith(
+            expect.objectContaining({ fromAmount: initialFromAmount })
+          )
+        })
+      })
+
+      describe('and it does not say how long to wait', () => {
+        beforeEach(() => {
+          retryAfter = undefined
+        })
+
+        it('should repeat the quote after the usual interval', async () => {
+          await callGetSafeRoute(buildRouteRequest())
+
+          expect(startTimes[1] - startTimes[0]).toBe(QUOTE_INTERVAL)
+        })
+      })
+
+      describe('and it asks for a wait that is too long', () => {
+        beforeEach(() => {
+          retryAfter = MAX_RATE_LIMIT_WAIT / 1000 + 1
+        })
+
+        it('should throw the error of Squid without repeating the quote', async () => {
+          await expect(callGetSafeRoute(buildRouteRequest())).rejects.toThrow(
+            'Request failed with status code 429'
+          )
+          expect(mockGetRoute).toHaveBeenCalledTimes(1)
+        })
+      })
+    })
+
+    describe('when Squid keeps rejecting the quote for exceeding the rate limit', () => {
+      beforeEach(() => {
+        mockGetRoute.mockImplementation(() => Promise.reject(rateLimitError(1)))
+      })
+
+      it('should throw the error of Squid after the last retry', async () => {
+        await expect(callGetSafeRoute(buildRouteRequest())).rejects.toThrow(
+          'Request failed with status code 429'
+        )
+        expect(mockGetRoute).toHaveBeenCalledTimes(1 + MAX_RATE_LIMIT_RETRIES)
+      })
+    })
+
+    describe('when Squid fails with another status', () => {
+      beforeEach(() => {
+        mockGetRoute.mockImplementation(() =>
+          Promise.reject(
+            Object.assign(new Error('Request failed with status code 500'), {
+              response: { status: 500, data: {} }
+            })
+          )
+        )
+      })
+
+      it('should throw the error of Squid without repeating the quote', async () => {
+        await expect(callGetSafeRoute(buildRouteRequest())).rejects.toThrow(
+          'Request failed with status code 500'
+        )
+        expect(mockGetRoute).toHaveBeenCalledTimes(1)
+      })
+    })
+
+    describe('when the quote fails for another reason', () => {
+      beforeEach(() => {
+        mockGetRoute.mockImplementation(() =>
+          Promise.reject(new Error('Price impact is above 6%'))
+        )
+      })
+
+      it('should throw the error of Squid without repeating the quote', async () => {
+        await expect(callGetSafeRoute(buildRouteRequest())).rejects.toThrow(
+          'Price impact is above 6%'
+        )
+        expect(mockGetRoute).toHaveBeenCalledTimes(1)
+      })
     })
 
     describe('when toAmountMin meets requiredMin on the first quote', () => {
@@ -243,4 +482,3 @@ describe('InsufficientLiquidityError', () => {
     })
   })
 })
-
