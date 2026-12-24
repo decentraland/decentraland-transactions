@@ -161,24 +161,57 @@ describe('AxelarProvider', () => {
       })
     })
 
-    describe('when two routes are requested at the same time', () => {
+    describe('when several routes are requested at the same time', () => {
       let startTimes: number[]
+      let gaps: () => number[]
 
       beforeEach(() => {
         startTimes = []
-        mockGetRoute.mockImplementation(() => {
-          startTimes.push(Date.now())
-          return Promise.resolve(fakeRouteResponse(SUFFICIENT_TO_AMOUNT_MIN))
+        gaps = () => startTimes.slice(1).map((time, i) => time - startTimes[i])
+      })
+
+      describe('and Squid accepts all the quotes', () => {
+        beforeEach(() => {
+          mockGetRoute.mockImplementation(() => {
+            startTimes.push(Date.now())
+            return Promise.resolve(fakeRouteResponse(SUFFICIENT_TO_AMOUNT_MIN))
+          })
+        })
+
+        it('should give each quote its own turn', async () => {
+          await Promise.all([
+            callGetSafeRoute(buildRouteRequest()),
+            callGetSafeRoute(buildRouteRequest()),
+            callGetSafeRoute(buildRouteRequest())
+          ])
+
+          expect(gaps()).toEqual([QUOTE_INTERVAL, QUOTE_INTERVAL])
         })
       })
 
-      it('should wait between their quotes', async () => {
-        await Promise.all([
-          callGetSafeRoute(buildRouteRequest()),
-          callGetSafeRoute(buildRouteRequest())
-        ])
+      describe('and Squid rejects the first quote for exceeding the rate limit', () => {
+        beforeEach(() => {
+          mockGetRoute.mockImplementation(() => {
+            startTimes.push(Date.now())
+            return startTimes.length === 1
+              ? Promise.reject(rateLimitError(1))
+              : Promise.resolve(fakeRouteResponse(SUFFICIENT_TO_AMOUNT_MIN))
+          })
+        })
 
-        expect(startTimes[1] - startTimes[0]).toBe(QUOTE_INTERVAL)
+        it('should repeat it after the turns already taken', async () => {
+          await Promise.all([
+            callGetSafeRoute(buildRouteRequest()),
+            callGetSafeRoute(buildRouteRequest()),
+            callGetSafeRoute(buildRouteRequest())
+          ])
+
+          expect(gaps()).toEqual([
+            QUOTE_INTERVAL,
+            QUOTE_INTERVAL,
+            QUOTE_INTERVAL
+          ])
+        })
       })
     })
 
@@ -252,6 +285,25 @@ describe('AxelarProvider', () => {
           'Request failed with status code 429'
         )
         expect(mockGetRoute).toHaveBeenCalledTimes(1 + MAX_RATE_LIMIT_RETRIES)
+      })
+    })
+
+    describe('when Squid fails with another status', () => {
+      beforeEach(() => {
+        mockGetRoute.mockImplementation(() =>
+          Promise.reject(
+            Object.assign(new Error('Request failed with status code 500'), {
+              response: { status: 500, data: {} }
+            })
+          )
+        )
+      })
+
+      it('should throw the error of Squid without repeating the quote', async () => {
+        await expect(callGetSafeRoute(buildRouteRequest())).rejects.toThrow(
+          'Request failed with status code 500'
+        )
+        expect(mockGetRoute).toHaveBeenCalledTimes(1)
       })
     })
 

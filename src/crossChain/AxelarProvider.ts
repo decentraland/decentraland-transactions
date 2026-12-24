@@ -785,7 +785,8 @@ export class AxelarProvider implements CrossChainProvider {
   }
 
   // Asks Squid for a quote, keeping QUOTE_INTERVAL between the ones of this
-  // provider and repeating those rejected for exceeding the rate limit.
+  // provider and repeating those rejected for exceeding the rate limit. The
+  // limit is per address, so buyers sharing a provider wait for each other.
   private async getQuote(
     routeRequest: Parameters<Squid['getRoute']>[0]
   ): Promise<RouteResponse> {
